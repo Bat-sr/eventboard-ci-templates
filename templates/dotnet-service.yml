@@ -1,0 +1,346 @@
+# Shared pipeline for the EventBoard .NET services (user-service, event-service, engagement-service, web).
+#
+# A service repo includes this file and sets only a few variables (see README.md).
+# What "deploy" means here:
+#   CI cannot reach the Kubernetes cluster (it runs in kind on a laptop).
+#   So "promote" means "the new image tag was committed to the gitops repo".
+#   Argo CD inside the cluster pulls that change and does the real rollout.
+#
+# Flow:
+#   merge request : lint -> test -> sonar -> sca -> build (no push)
+#   main          : lint -> test -> sonar -> sca -> build+push -> Trivy scan -> promote dev -> uat -> prod merge request
+
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # Avoid duplicate pipelines: a branch with an open MR only runs the MR pipeline.
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+stages:
+  - lint
+  - test
+  - sast
+  - sca
+  - build
+  - scan
+  - promote
+
+# GitLab's own scanners are optional. Set ENABLE_GITLAB_SECURITY_SCANS=true to turn them on.
+include:
+  - template: Jobs/SAST.gitlab-ci.yml
+    rules:
+      - if: '$ENABLE_GITLAB_SECURITY_SCANS == "true"'
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+    rules:
+      - if: '$ENABLE_GITLAB_SECURITY_SCANS == "true"'
+
+variables:
+  AST_ENABLE_MR_PIPELINES: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  NUGET_PACKAGES: "$CI_PROJECT_DIR/.nuget/packages"
+  IMAGE: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+  GITOPS_PROJECT_PATH: "$CI_PROJECT_NAMESPACE/gitops"
+  CI_TOOLS_REGISTRY: "$CI_REGISTRY/$CI_PROJECT_NAMESPACE/ci-templates"
+  DOCKER_VERSION: "28"  # verify: docker:28 and docker:28-dind tags exist on Docker Hub
+  # Trivy is pinned to 0.69.3, the newest release NOT affected by the March 2026 supply-chain attack
+  # (0.69.4 binary and 0.69.5/0.69.6 Docker Hub images were malicious: GHSA-69fq-xp46-6x23).
+  # TODO: add the image digest so the tag cannot be swapped: aquasec/trivy:0.69.3@sha256:<digest>
+  TRIVY_IMAGE: "aquasec/trivy:0.69.3"
+  SONAR_HOST_URL: "https://sonarcloud.io"
+  SONAR_PROJECT_KEY: "${SONAR_ORGANIZATION}_${CI_PROJECT_NAME}"
+  SONAR_QG_WAIT: "false"
+  ODC_FAIL_CVSS: "9"
+  # Used by the tests of the services that have a database (each test run creates its own database).
+  TEST_PG_CONNECTION: "Host=postgres;Port=5432;Username=postgres;Password=postgres;Database=postgres"
+
+.rules-mr-and-main: &rules_mr_main
+  - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+.rules-main: &rules_main
+  - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ------------------------------------------------------------------ lint
+lint:dockerfile:
+  stage: lint
+  image: hadolint/hadolint:v2.12.0-debian  # the -debian variant has a shell, GitLab needs one
+  script:
+    - hadolint Dockerfile
+  interruptible: true
+  needs: []
+  rules: *rules_mr_main
+
+# ------------------------------------------------------------------ test
+test:unit:
+  stage: test
+  image: mcr.microsoft.com/dotnet/sdk:10.0
+  needs: []
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+  variables:
+    POSTGRES_PASSWORD: postgres
+    POSTGRES_DB: postgres
+  cache:
+    key:
+      files:
+        - $DOTNET_PROJECT
+        - $DOTNET_TEST_PROJECT
+    paths:
+      - .nuget/packages
+  script:
+    - dotnet restore "$DOTNET_TEST_PROJECT"
+    - dotnet build "$DOTNET_TEST_PROJECT" -c Release --no-restore
+    - >
+      dotnet test "$DOTNET_TEST_PROJECT" -c Release --no-build
+      --logger "junit;LogFilePath=$CI_PROJECT_DIR/TestResults/junit.xml"
+      --collect:"XPlat Code Coverage;Format=cobertura,opencover"
+      --results-directory "$CI_PROJECT_DIR/TestResults"
+    - dotnet list "$DOTNET_PROJECT" package --vulnerable --include-transitive || true
+    - dotnet publish "$DOTNET_PROJECT" -c Release -o "$CI_PROJECT_DIR/publish" --no-restore /p:UseAppHost=false
+  artifacts:
+    when: always
+    expire_in: 1 day
+    paths:
+      - TestResults/
+      - publish/
+    reports:
+      junit: TestResults/junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: "TestResults/**/coverage.cobertura.xml"
+  interruptible: true
+  rules: *rules_mr_main
+
+# ------------------------------------------------------------------ sast (SonarQube Cloud)
+sast:sonarqube:
+  stage: sast
+  image: mcr.microsoft.com/dotnet/sdk:10.0
+  needs:
+    - test:unit
+  allow_failure: true
+  cache:
+    key: sonar-$CI_PROJECT_NAME
+    paths:
+      - .sonar/cache
+      - .nuget/packages
+  script:
+    - |
+      if [ -z "${SONAR_TOKEN:-}" ] || [ -z "${SONAR_ORGANIZATION:-}" ]; then
+        echo "SONAR_TOKEN or SONAR_ORGANIZATION not set: skipping SonarQube Cloud analysis (see ci-templates README)."
+        exit 0
+      fi
+    - dotnet tool install --tool-path .sonar/scanner dotnet-sonarscanner ${SONAR_SCANNER_VERSION:+--version $SONAR_SCANNER_VERSION}
+    - export PATH="$PATH:$CI_PROJECT_DIR/.sonar/scanner"
+    - >
+      dotnet-sonarscanner begin /k:"$SONAR_PROJECT_KEY" /o:"$SONAR_ORGANIZATION" /d:sonar.token="$SONAR_TOKEN"
+      /d:sonar.host.url="$SONAR_HOST_URL" /d:sonar.cs.opencover.reportsPaths="TestResults/**/coverage.opencover.xml"
+      /d:sonar.qualitygate.wait="$SONAR_QG_WAIT" /d:sonar.exclusions="**/Migrations/**,**/wwwroot/lib/**"
+    - dotnet build "$DOTNET_TEST_PROJECT" -c Release
+    - dotnet-sonarscanner end /d:sonar.token="$SONAR_TOKEN"
+  interruptible: true
+  rules: *rules_mr_main
+
+# ------------------------------------------------------------------ sca (OWASP Dependency-Check)
+sca:dependency-check:
+  stage: sca
+  image:
+    name: $CI_TOOLS_REGISTRY/odc-data:latest
+    entrypoint: [""]
+  needs:
+    - test:unit
+  script:
+    - >
+      /usr/share/dependency-check/bin/dependency-check.sh --noupdate --project "$SERVICE_NAME" --scan publish
+      --format HTML --format JSON --format JUNIT --out odc-report
+      --suppression dependency-check-suppressions.xml --disableOssIndex
+      --failOnCVSS "$ODC_FAIL_CVSS" --junitFailOnCVSS "$ODC_FAIL_CVSS"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - odc-report/
+    reports:
+      junit: odc-report/dependency-check-junit.xml
+  interruptible: true
+  rules:
+    - if: '$SCA_ENFORCE == "true" && ($CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH)'
+      allow_failure: false
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      allow_failure: true
+
+# ------------------------------------------------------------------ build
+build:image:
+  stage: build
+  image: docker:$DOCKER_VERSION
+  services:
+    - name: "docker:${DOCKER_VERSION}-dind"
+      alias: docker
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_HOST: "tcp://docker:2376"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "/certs/client"
+  needs:
+    - lint:dockerfile
+    - test:unit
+  interruptible: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      variables:
+        PUSH_IMAGE: "false"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      variables:
+        PUSH_IMAGE: "true"
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    # buildx cannot build a docker-container builder from DOCKER_HOST/TLS env vars directly,
+    # so make a context first and create the builder on it.
+    - docker context create ci-context
+    - docker buildx create --use --driver docker-container --name ci ci-context
+  script:
+    # --provenance=false keeps a single-manifest image that shows cleanly in the GitLab registry UI.
+    - |
+      set -- --pull --provenance=false \
+        --build-arg "APP_VERSION=$CI_COMMIT_SHORT_SHA" \
+        --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+        --label "org.opencontainers.image.source=$CI_PROJECT_URL" \
+        --cache-from "type=registry,ref=$CI_REGISTRY_IMAGE/cache:main"
+      if [ "$PUSH_IMAGE" = "true" ]; then
+        docker buildx build "$@" \
+          --cache-to "type=registry,ref=$CI_REGISTRY_IMAGE/cache:main,mode=max,image-manifest=true,oci-mediatypes=true" \
+          -t "$IMAGE" --push .
+      else
+        echo "Merge request: build only, nothing is pushed."
+        docker buildx build "$@" --output type=cacheonly .
+      fi
+
+# ------------------------------------------------------------------ scan
+scan:trivy:
+  stage: scan
+  image:
+    name: $TRIVY_IMAGE
+    entrypoint: [""]
+  needs:
+    - build:image
+  variables:
+    TRIVY_USERNAME: $CI_REGISTRY_USER
+    TRIVY_PASSWORD: $CI_REGISTRY_PASSWORD
+    TRIVY_NO_PROGRESS: "true"
+    TRIVY_CACHE_DIR: ".trivycache/"
+  cache:
+    key: trivy-db
+    paths:
+      - .trivycache/
+  script:
+    - |
+      case "$TRIVY_IMAGE" in
+        *@sha256:*) ;;
+        *) echo "WARNING: TRIVY_IMAGE is pinned by tag only. Pin it by digest (see comment at the top of the variables)." ;;
+      esac
+    - trivy image --format json -o trivy-report.json "$IMAGE"
+    - trivy image --format cyclonedx -o sbom.cdx.json "$IMAGE"
+    # Readable table in the job log
+    - trivy image --severity HIGH,CRITICAL "$IMAGE"
+    # The gate: fail on CRITICAL vulnerabilities that already have a fix
+    - trivy image --exit-code 1 --severity CRITICAL --ignore-unfixed "$IMAGE"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - trivy-report.json
+      - sbom.cdx.json
+    reports:
+      cyclonedx: sbom.cdx.json
+  rules: *rules_main
+
+# ------------------------------------------------------------------ promote
+.promote:
+  stage: promote
+  image:
+    name: $CI_TOOLS_REGISTRY/promote:1
+    entrypoint: [""]
+  resource_group: gitops-repo
+  interruptible: false
+  rules: *rules_main
+  before_script:
+    - |
+      if [ -z "${GITOPS_DEPLOY_KEY_B64:-}" ]; then
+        echo "GITOPS_DEPLOY_KEY_B64 is not set. Add it in Settings > CI/CD > Variables (see GETTING-STARTED.md)." >&2
+        exit 1
+      fi
+
+promote:dev:
+  extends: .promote
+  needs:
+    - build:image
+    - scan:trivy
+    - test:unit
+    - job: sast:sonarqube
+      optional: true
+    - job: sca:dependency-check
+      optional: true
+    - job: semgrep-sast
+      optional: true
+    - job: secret_detection
+      optional: true
+  script:
+    - promote.sh "$SERVICE_NAME" dev "$CI_COMMIT_SHORT_SHA" direct
+  environment:
+    name: dev
+    deployment_tier: development
+
+promote:uat:
+  extends: .promote
+  needs:
+    - promote:dev
+  script:
+    - promote.sh "$SERVICE_NAME" uat "$CI_COMMIT_SHORT_SHA" direct
+  environment:
+    name: uat
+    deployment_tier: staging
+
+# Prod is NOT changed here. This opens (or updates) a merge request in the gitops repo.
+# Merging that MR is the production approval. "prepare" avoids a fake "deployed" record before the merge.
+promote:prod-mr:
+  extends: .promote
+  needs:
+    - promote:uat
+  script:
+    - promote.sh "$SERVICE_NAME" prod "$CI_COMMIT_SHORT_SHA" mr
+  environment:
+    name: production
+    deployment_tier: production
+    action: prepare
+
+# ------------------------------------------------------------------ database migrations (manual)
+# Creates the EF Core migration files. Run it once per DB service, download the artifact, commit src/*/Migrations/.
+ef:scaffold:
+  stage: test
+  image: mcr.microsoft.com/dotnet/sdk:10.0
+  needs: []
+  when: manual
+  allow_failure: true
+  variables:
+    MIGRATION_NAME: InitialCreate
+  script:
+    - dotnet tool install --tool-path /tmp/ef dotnet-ef --version 10.0.3
+    - export PATH="$PATH:/tmp/ef"
+    - PROJ_DIR=$(dirname "$DOTNET_PROJECT")
+    - dotnet ef migrations add "$MIGRATION_NAME" --project "$DOTNET_PROJECT" --startup-project "$DOTNET_PROJECT" --output-dir Migrations
+    - ls -la "$PROJ_DIR/Migrations"
+    - |
+      for f in "$PROJ_DIR"/Migrations/*.cs; do echo "===== $f"; cat "$f"; done
+  artifacts:
+    when: on_success
+    expire_in: 1 week
+    paths:
+      - src/*/Migrations/
+  rules:
+    - if: '$HAS_DATABASE == "true" && ($CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH)'
+      when: manual

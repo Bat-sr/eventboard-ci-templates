@@ -1,0 +1,78 @@
+# Pipeline of the ci-templates repo itself: check the YAML and build the two tool images.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+stages:
+  - lint
+  - build
+
+variables:
+  DOCKER_VERSION: "28"  # verify: docker:28 and docker:28-dind tags exist on Docker Hub
+  ODC_VERSION: "12.1.0"  # verify: newest 12.x tag of owasp/dependency-check on Docker Hub
+
+lint:yaml:
+  stage: lint
+  image: alpine:3.22
+  before_script:
+    - apk add --no-cache yamllint
+  script:
+    - yamllint templates .gitlab-ci.yml
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+.dind:
+  image: docker:$DOCKER_VERSION
+  services:
+    - name: "docker:${DOCKER_VERSION}-dind"
+      alias: docker
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_HOST: "tcp://docker:2376"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "/certs/client"
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker context create ci-context
+    - docker buildx create --use --driver docker-container --name ci ci-context
+
+build:promote-image:
+  extends: .dind
+  stage: build
+  script:
+    - >
+      docker buildx build --provenance=false
+      -t "$CI_REGISTRY_IMAGE/promote:1" -t "$CI_REGISTRY_IMAGE/promote:$CI_COMMIT_SHORT_SHA"
+      --push images/promote
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - images/promote/**/*
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+build:odc-data-image:
+  extends: .dind
+  stage: build
+  timeout: 90m
+  script:
+    - BASE="$CI_REGISTRY_IMAGE/odc-data:latest"; docker pull "$BASE" >/dev/null 2>&1 || BASE="owasp/dependency-check:$ODC_VERSION"
+    - printf '%s' "${NVD_API_KEY:-}" > /tmp/nvd_key
+    - '[ -n "${NVD_API_KEY:-}" ] || echo "WARNING: NVD_API_KEY not set. The first download can take over an hour and may hit HTTP 403."'
+    - >
+      docker buildx build --provenance=false --build-arg DATA_BASE="$BASE" --build-arg ODC_VERSION="$ODC_VERSION"
+      --secret id=nvd_api_key,src=/tmp/nvd_key
+      -t "$CI_REGISTRY_IMAGE/odc-data:latest" -t "$CI_REGISTRY_IMAGE/odc-data:$(date +%Y%m%d)"
+      --push images/odc-data
+    - rm -f /tmp/nvd_key
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - images/odc-data/**/*
