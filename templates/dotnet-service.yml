@@ -155,6 +155,7 @@ sca:dependency-check:
   needs:
     - test:unit
   script:
+    - mkdir -p odc-report
     - >
       /usr/share/dependency-check/bin/dependency-check.sh --noupdate --project "$SERVICE_NAME" --scan publish
       --format HTML --format JSON --format JUNIT --out odc-report
