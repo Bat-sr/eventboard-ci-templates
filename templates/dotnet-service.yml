@@ -333,7 +333,8 @@ ef:scaffold:
     - export PATH="$PATH:/tmp/ef"
     - PROJ_DIR=$(dirname "$DOTNET_PROJECT")
     - dotnet restore "$DOTNET_PROJECT"
-    - dotnet ef migrations add "$MIGRATION_NAME" --project "$DOTNET_PROJECT" --startup-project "$DOTNET_PROJECT" --output-dir Migrations
+    - dotnet build "$DOTNET_PROJECT" --no-restore
+    - dotnet ef migrations add "$MIGRATION_NAME" --project "$DOTNET_PROJECT" --startup-project "$DOTNET_PROJECT" --output-dir Migrations --no-build --verbose
     - ls -la "$PROJ_DIR/Migrations"
     - |
       for f in "$PROJ_DIR"/Migrations/*.cs; do echo "===== $f"; cat "$f"; done
