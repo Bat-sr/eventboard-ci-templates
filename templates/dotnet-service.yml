@@ -52,7 +52,10 @@ variables:
   # TODO: add the image digest so the tag cannot be swapped: aquasec/trivy:0.69.3@sha256:<digest>
   TRIVY_IMAGE: "aquasec/trivy:0.69.3"
   SONAR_HOST_URL: "https://sonarcloud.io"
-  SONAR_PROJECT_KEY: "${SONAR_ORGANIZATION}_${CI_PROJECT_NAME}"
+  # The SonarQube Cloud projects were imported from the GitHub mirrors (github.com/Bat-sr/eventboard-<service>),
+  # so their keys are Bat-sr_eventboard-<service>. Keys are case-sensitive.
+  SONAR_PROJECT_KEY_PREFIX: "Bat-sr_eventboard-"
+  SONAR_PROJECT_KEY: "${SONAR_PROJECT_KEY_PREFIX}${CI_PROJECT_NAME}"
   SONAR_QG_WAIT: "false"
   ODC_FAIL_CVSS: "9"
   # Used by the tests of the services that have a database (each test run creates its own database).
